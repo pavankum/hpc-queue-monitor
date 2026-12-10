@@ -1,11 +1,24 @@
 # hpc-queue-monitor
 
+![licence MIT](https://img.shields.io/badge/licence-MIT-blue)
+![python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
+![dependencies none](https://img.shields.io/badge/dependencies-none-brightgreen)
+![platform Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
+![scheduler Slurm](https://img.shields.io/badge/scheduler-Slurm-orange)
+
 Look at your cluster jobs in a window, and move work to and from the cluster,
 without a monitor daemon, a web service, or anything to install.
 
 It does nothing on its own. One `ssh` call when you press **Refresh**, one when
 you select a job to read the end of its log. Nothing runs when the window is
 closed.
+
+![The queue window: one row per job, coloured by state, with the end of the selected job's log below](docs/screenshot.png)
+
+*Sample data. The selected job is the case this tool exists for: Slurm calls it
+`FAILED`, but the log shows it caught `SIGUSR1` at the wall-time cap,
+checkpointed and exited 75, so the window reads it as resumable rather than
+broken.*
 
 ```
 ./hpcq setup        # fill in your cluster details (terminal or --gui)
