@@ -192,6 +192,10 @@ other names containing the job id. When neither source finds anything, the
 window says what Slurm recorded and where it looked, rather than just coming up
 empty. An interactive `srun` session legitimately has no log file.
 
+## Licence
+
+MIT. See [LICENSE](LICENSE).
+
 ## Scope
 
 Slurm only, and tested against one site (UCI's HPC3). The `sacct` field list and
