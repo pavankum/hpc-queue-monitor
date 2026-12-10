@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# hpc-queue-monitor: connect to a Slurm cluster, move work to and from it, and
+# look at the job queue. Needs bash, ssh, rsync, coreutils and python3; nothing
+# to install. See README.md.
+set -euo pipefail
+
+die()  { printf 'hpcq: %s\n' "$*" >&2; exit 1; }
+note() { printf '\033[1m==>\033[0m %s\n' "$*" >&2; }
+
+PKG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+QUEUE_WM_CLASS="Hpcqueue"   # must match tk.Tk(className=) in queue_monitor.py
+
+# Find a python that can actually open the window. PATH alone is not enough:
+# a desktop launcher starts with the session PATH, which on many machines has
+# only /usr/bin/python3 -- and distributions ship tkinter separately. So look in
+# the obvious conda locations too. Two passes: anything that imports tkinter is
+# usable; among those, prefer one whose Tk renders real fonts (conda-forge's
+# tk=*=noxft_* cannot).
+_has_tkinter() { "$1" -c "import tkinter" >/dev/null 2>&1; }
+_has_good_fonts() {
+    "$1" -c '
+import sys, tkinter as tk, tkinter.font as f
+r = tk.Tk(); r.withdraw()
+bad = ("fixed", "nimbus sans l")
+ok = f.Font(root=r, family="DejaVu Sans", size=10).actual("family").lower() not in bad
+r.destroy(); sys.exit(0 if ok else 1)' >/dev/null 2>&1
+}
+
+pick_python() {
+    local -a cands=() working=() ; local c root conf_py
+    [[ -n "${HPCQ_PYTHON:-}" ]] && cands+=("$HPCQ_PYTHON")
+    conf_py=$(python3 "$PKG_DIR/config.py" --get python 2>/dev/null || true)
+    [[ -n "$conf_py" ]] && cands+=("$conf_py")
+    [[ -n "${CONDA_PREFIX:-}" ]] && cands+=("$CONDA_PREFIX/bin/python3")
+    cands+=(python3 /usr/bin/python3)
+    for root in "$HOME/miniforge3" "$HOME/mambaforge" "$HOME/miniconda3" "$HOME/anaconda3"; do
+        [[ -x "$root/bin/python3" ]] && cands+=("$root/bin/python3")
+    done
+    # a few environments, most recently used first, so this stays bounded
+    while IFS= read -r c; do [[ -n "$c" ]] && cands+=("$c"); done < <(
+        ls -1dt "$HOME"/{miniforge3,mambaforge,miniconda3,anaconda3}/envs/*/bin/python3 2>/dev/null | head -8)
+
+    for c in "${cands[@]}"; do
+        command -v "$c" >/dev/null 2>&1 || continue
+        _has_tkinter "$c" && working+=("$c")
+    done
+    for c in "${working[@]}"; do
+        _has_good_fonts "$c" && { printf '%s' "$c"; return 0; }
+    done
+    [[ ${#working[@]} -gt 0 ]] && { printf '%s' "${working[0]}"; return 0; }
+    printf 'python3'
+}
+
+PY="${HPCQ_PYTHON:-python3}"
+command -v "$PY" >/dev/null 2>&1 || die "python3 not found on PATH"
+
+load_config() {
+    local shell_vars
+    shell_vars=$("$PY" "$PKG_DIR/config.py" --shell) || die "could not read the configuration"
+    eval "$shell_vars"
+    [[ -n "${HPCQ_USER:-}" && -n "${HPCQ_LOGIN_HOST:-}" ]] ||
+        die "not configured yet -- run 'hpcq setup' (terminal) or 'hpcq setup --gui'"
+}
+
+COMMON_EXCLUDE=(
+    --exclude '.git/' --exclude '.git' --exclude '__pycache__/' --exclude '*.pyc'
+    --exclude '.ipynb_checkpoints/' --exclude '.DS_Store' --exclude '.rsync-partial/'
+    --exclude '.conda/' --exclude '*.egg-info/' --exclude '.pytest_cache/'
+)
+BULK_EXCLUDE=(
+    --exclude '*.nc' --exclude '*.dcd' --exclude '*.xtc' --exclude '*.trr'
+    --exclude '*.chk' --exclude '*.rst7' --exclude 'checkpoint*'
+)
+# No -p/-g: preserving local permissions and group on shared storage is what
+# breaks the setgid bit and mis-bills a group quota.
+RSYNC_BASE=(
+    rsync -rltzvh --no-perms --no-group --partial-dir=.rsync-partial --timeout=600
+    --skip-compress=nc/dcd/xtc/trr/gz/bz2/xz/zip/tar/h5/npz/png/jpg/pdf
+)
+
+remote_for() {
+    local rel="${1%/}" entry k v
+    if [[ -n "${HPCQ_PATH_MAP[*]:-}" ]]; then
+        for entry in "${HPCQ_PATH_MAP[@]}"; do
+            [[ -n "$entry" ]] || continue
+            k="${entry%%=*}"; v="${entry#*=}"; k="${k%/}"
+            [[ "$rel" == "$k" ]] && { printf '%s' "$v"; return; }
+            [[ "$rel" == "$k"/* ]] && { printf '%s' "$v/${rel#"$k"/}"; return; }
+        done
+    fi
+    printf '%s' "$HPCQ_REMOTE_ROOT/$rel"
+}
+
+local_root() {
+    [[ -n "${HPCQ_LOCAL_ROOT:-}" ]] ||
+        die "no local project directory set -- add one in 'hpcq setup'"
+    [[ -d "$HPCQ_LOCAL_ROOT" ]] || die "local project directory does not exist: $HPCQ_LOCAL_ROOT"
+    printf '%s' "$HPCQ_LOCAL_ROOT"
+}
+
+# Accept a path as typed from anywhere: first as given (natural when you are
+# working inside the project), then as project-relative (natural when you are not).
+relativise() {
+    local root abs alt; root=$(local_root); abs=$(realpath -m -- "$1")
+    case "$abs" in
+        "$root"|"$root"/*) ;;
+        *)  if [[ "$1" != /* ]]; then
+                alt=$(realpath -m -- "$root/$1")
+                case "$alt" in "$root"|"$root"/*) abs="$alt" ;; esac
+            fi ;;
+    esac
+    case "$abs" in
+        "$root") printf '.' ;;
+        "$root"/*) printf '%s' "${abs#"$root"/}" ;;
+        *) die "$1 is outside the local project directory ($root)" ;;
+    esac
+}
+
+remote_mkdir() {
+    local dir="$1" cmd
+    cmd="mkdir -p -- \"\$1\""
+    [[ -n "${HPCQ_LAB_GROUP:-}" ]] &&
+        cmd+=" && { chgrp -- \"\$2\" \"\$1\" 2>/dev/null || true; chmod g+s -- \"\$1\" 2>/dev/null || true; }"
+    "${HPCQ_XFER_SSH[@]}" bash -s -- "$dir" "${HPCQ_LAB_GROUP:-}" <<<"$cmd"
+}
+
+fix_perms() {
+    local dir="$1"
+    [[ -n "${HPCQ_LAB_GROUP:-}" ]] || return 0
+    note "fixing group/setgid under $dir"
+    "${HPCQ_XFER_SSH[@]}" bash -s -- "$dir" "$HPCQ_LAB_GROUP" <<'REMOTE'
+set -u
+dir="$1"; grp="$2"
+chgrp -R -- "$grp" "$dir" 2>/dev/null || true
+find "$dir" -type d -exec chmod g+s {} + 2>/dev/null || true
+ls -ld -- "$dir"
+REMOTE
+}
+
+usage() {   # usage [exit-code]
+    cat >&2 <<'USAGE'
+usage: hpcq <command> [args]
+
+  setup [--gui]          create or edit the configuration
+  config [--path]        show the current configuration
+  ssh-setup              write an ~/.ssh/config block (shared connection, key, hosts)
+
+  connect                authenticate once; later commands reuse the connection
+  disconnect             close the shared connections
+  shell                  interactive login shell
+  run <cmd>...           run one command on the login host
+  status                 queue and storage summary, as text
+
+  queue                  open the job queue window
+  install-launcher [--desktop]
+                         add that window to the app grid (and the desktop)
+
+  push [-y] [--with-traj] [--delete] [path ...]
+  pull [-y] [--with-traj] [path ...]
+                         mirror paths between the local project and the cluster.
+                         Both are DRY RUNS until you add -y.
+  fix-perms <path>...    re-assert the shared group + setgid on a remote tree
+USAGE
+    exit "${1:-2}"
+}
+
+cmd_setup() {
+    if [[ "${1:-}" == "--gui" ]]; then
+        local py; py=$(pick_python)
+        exec "$py" "$PKG_DIR/setup_dialog.py"
+    fi
+    exec "$PY" "$PKG_DIR/config.py" --setup
+}
+
+cmd_ssh_setup() {
+    load_config
+    local alias_name="${HPCQ_LOGIN_HOST%%.*}"
+    local dir="$HOME/.ssh/config.d" dest="$HOME/.ssh/config.d/$alias_name" main="$HOME/.ssh/config"
+    mkdir -p -- "$dir" "$HOME/.ssh/cm"
+    chmod 700 -- "$HOME/.ssh" "$HOME/.ssh/cm" "$dir"
+
+    {
+        cat <<HEADER
+# Written by hpcq ssh-setup. Edit freely; re-running overwrites this file.
+#
+# ControlMaster keeps one authenticated connection and lets every later ssh,
+# rsync and scp ride over it, so a passphrase or two-factor prompt happens once
+# per session rather than once per command. The real hostnames are listed as
+# patterns too, so a ProxyJump written elsewhere in your config reuses the same
+# connection instead of opening its own.
+
+Host $alias_name $HPCQ_LOGIN_HOST
+    HostName $HPCQ_LOGIN_HOST
+    User $HPCQ_USER
+HEADER
+        [[ "${HPCQ_PORT:-22}" != 22 ]] && printf '    Port %s\n' "$HPCQ_PORT"
+        [[ -n "${HPCQ_SSH_KEY:-}" ]] && printf '    IdentityFile %s\n    IdentitiesOnly yes\n' "$HPCQ_SSH_KEY"
+        cat <<'COMMON'
+    ControlMaster auto
+    ControlPath ~/.ssh/cm/%C
+    ControlPersist 8h
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+COMMON
+        if [[ -n "${HPCQ_TRANSFER_HOST:-}" && "$HPCQ_TRANSFER_HOST" != "$HPCQ_LOGIN_HOST" ]]; then
+            cat <<XFER
+
+Host ${alias_name}-dtn $HPCQ_TRANSFER_HOST
+    HostName $HPCQ_TRANSFER_HOST
+    User $HPCQ_USER
+XFER
+            [[ -n "${HPCQ_SSH_KEY:-}" ]] && printf '    IdentityFile %s\n    IdentitiesOnly yes\n' "$HPCQ_SSH_KEY"
+            cat <<'COMMON2'
+    ControlMaster auto
+    ControlPath ~/.ssh/cm/%C
+    ControlPersist 8h
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+COMMON2
+        fi
+    } > "$dest"
+    chmod 600 -- "$dest"
+    note "wrote $dest"
+
+    if [[ -f "$main" ]] && grep -qE '^[[:space:]]*Include[[:space:]]+(~/\.ssh/)?config\.d/\*' "$main"; then
+        note "~/.ssh/config already includes config.d/*"
+    else
+        [[ -f "$main" ]] && cp -- "$main" "$main.bak.$(date +%Y%m%d%H%M%S)" && note "backed up $main"
+        printf 'Include config.d/*\n\n%s' "$(cat -- "$main" 2>/dev/null)" > "$main.new"
+        mv -- "$main.new" "$main"; chmod 600 -- "$main"
+        note "added 'Include config.d/*' at the top of $main"
+    fi
+    note "resolved config for $HPCQ_LOGIN_HOST:"
+    ssh -G "$HPCQ_LOGIN_HOST" 2>/dev/null |
+        grep -E '^(hostname|user|port|identityfile|controlpath|controlpersist) ' | sed 's/^/      /' >&2
+}
+
+cmd_connect() {
+    load_config
+    local t
+    for t in "$HPCQ_LOGIN_TARGET" "$HPCQ_XFER_TARGET"; do
+        [[ -n "$t" ]] || continue
+        if ssh -O check "$t" 2>/dev/null; then
+            note "$t: already connected"
+        else
+            note "$t: authenticating (expect a passphrase and/or a two-factor prompt)"
+            ssh -fN "$t" && note "$t: connected"
+        fi
+        [[ "$HPCQ_LOGIN_TARGET" == "$HPCQ_XFER_TARGET" ]] && break
+    done
+}
+
+cmd_disconnect() {
+    load_config
+    local t
+    for t in "$HPCQ_LOGIN_TARGET" "$HPCQ_XFER_TARGET"; do
+        [[ -n "$t" ]] || continue
+        ssh -O exit "$t" 2>/dev/null && note "$t: closed" || note "$t: was not connected"
+        [[ "$HPCQ_LOGIN_TARGET" == "$HPCQ_XFER_TARGET" ]] && break
+    done
+}
+
+cmd_status() {
+    load_config
+    ssh -t "$HPCQ_LOGIN_TARGET" '
+        echo "--- jobs ---"
+        squeue -u "$USER" -o "%.10i %.12P %.28j %.2t %.11M %.6D %R" || true
+        echo; echo "--- recent ---"
+        sacct -X -u "$USER" --starttime now-3days -o JobID,JobName%28,State,Elapsed,End 2>/dev/null | tail -15 || true
+    '
+}
+
+cmd_queue() {
+    local py; py=$(pick_python)
+    exec "$py" "$PKG_DIR/queue_monitor.py" "$@"
+}
+
+cmd_install_launcher() {
+    local dir="$HOME/.local/share/applications"
+    local dest="$dir/hpc-queue-monitor.desktop"
+    local icon="$PKG_DIR/icons/hpc-queue-monitor.png"
+    mkdir -p -- "$dir"
+    # Prefer the standalone build when one exists: it carries its own Python and
+    # Tk, so the launcher does not depend on whatever PATH the desktop provides.
+    local exec_line="$PKG_DIR/hpcq queue"
+    if [[ -x "$PKG_DIR/dist/hpc-queue-monitor" ]]; then
+        exec_line="$PKG_DIR/dist/hpc-queue-monitor"
+        note "using the standalone build at dist/hpc-queue-monitor"
+    else
+        note "no standalone build found; the launcher will use ./hpcq queue"
+        note "run ./build_executable.sh to make one that needs no python at all"
+    fi
+    cat > "$dest" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Cluster job queue
+GenericName=HPC job queue
+Comment=Jobs sent to the cluster, checked when you ask
+Exec=$exec_line
+Path=$PKG_DIR
+Icon=$icon
+Terminal=false
+Categories=System;Monitor;
+Keywords=slurm;hpc;jobs;queue;cluster;
+StartupWMClass=$QUEUE_WM_CLASS
+DESKTOP
+    chmod 644 -- "$dest"
+    local t n
+    for n in 16 24 32 48 64 128; do
+        t="$HOME/.local/share/icons/hicolor/${n}x${n}/apps"
+        [[ -f "$PKG_DIR/icons/hpc-queue-monitor-$n.png" ]] || continue
+        mkdir -p -- "$t" && cp -- "$PKG_DIR/icons/hpc-queue-monitor-$n.png" "$t/hpc-queue-monitor.png"
+    done
+    command -v gtk-update-icon-cache >/dev/null &&
+        gtk-update-icon-cache -q -t -f "$HOME/.local/share/icons/hicolor" 2>/dev/null
+    command -v update-desktop-database >/dev/null && update-desktop-database "$dir" 2>/dev/null
+    note "installed $dest"
+    note "search your applications for \"Cluster job queue\"; right-click its icon to pin it"
+    if [[ "${1:-}" == "--desktop" ]]; then
+        local ondesk="${XDG_DESKTOP_DIR:-$HOME/Desktop}/hpc-queue-monitor.desktop"
+        if [[ -d "$(dirname -- "$ondesk")" ]]; then
+            cp -- "$dest" "$ondesk" && chmod +x -- "$ondesk"
+            if ! { command -v gio >/dev/null && gio set "$ondesk" metadata::trusted true 2>/dev/null; }; then
+                note "GNOME may show it greyed out: right-click it, choose \"Allow Launching\""
+            fi
+            note "placed an icon on your desktop: $ondesk"
+        else
+            note "no Desktop directory found; skipped the desktop icon"
+        fi
+    fi
+}
+
+do_sync() {
+    load_config
+    local direction="$1"; shift
+    local go=0 with_traj=0 delete=0
+    local -a paths=()
+    while (($#)); do
+        case "$1" in
+            -y|--go) go=1 ;;
+            --with-traj|--with-trajectories) with_traj=1 ;;
+            --delete) delete=1 ;;
+            -h|--help) usage ;;
+            -*) die "unknown option $1" ;;
+            *) paths+=("$1") ;;
+        esac
+        shift
+    done
+    ((${#paths[@]})) || paths=("$PWD")
+    local root; root=$(local_root)
+
+    local -a args=("${RSYNC_BASE[@]}" "${COMMON_EXCLUDE[@]}")
+    ((with_traj)) || args+=("${BULK_EXCLUDE[@]}")
+    if ((delete)); then
+        [[ "$direction" == push ]] || die "--delete is only allowed on push"
+        args+=(--delete)
+    fi
+    if [[ "$direction" == push && -n "${HPCQ_LAB_GROUP:-}" ]]; then
+        # --chown overrides the earlier --no-group (last option wins) and keeps
+        # usage billed to the shared group. --chmod cannot carry setgid while
+        # --no-perms is set, so fix_perms does that afterwards.
+        args+=("--chown=:$HPCQ_LAB_GROUP" "--chmod=D2770,Fug=rwX,Fo=")
+    fi
+    [[ -n "${HPCQ_RSYNC_EXTRA:-}" ]] && { read -r -a extra <<<"$HPCQ_RSYNC_EXTRA"; args+=("${extra[@]}"); }
+    if ((go)); then args+=(--info=progress2); else args+=(--dry-run --itemize-changes); fi
+
+    local p rel remote src dst
+    for p in "${paths[@]}"; do
+        rel=$(relativise "$p")
+        remote=$(remote_for "$rel")
+        if [[ "$direction" == push ]]; then
+            [[ -e "$root/$rel" ]] || die "$rel does not exist locally"
+            if [[ -d "$root/$rel" ]]; then
+                src="$root/$rel/"; dst="$HPCQ_XFER_TARGET:$remote/"
+                ((go)) && remote_mkdir "$remote"
+            else
+                src="$root/$rel"; dst="$HPCQ_XFER_TARGET:$remote"
+                ((go)) && remote_mkdir "$(dirname -- "$remote")"
+            fi
+        else
+            if [[ -d "$root/$rel" ]] || ((go)); then
+                ((go)) && mkdir -p -- "$root/$rel"
+                src="$HPCQ_XFER_TARGET:$remote/"; dst="$root/$rel/"
+            else
+                src="$HPCQ_XFER_TARGET:$remote"; dst="$root/$rel"
+            fi
+        fi
+        note "$direction ${go:+(live) }$rel"
+        note "  $src  ->  $dst"
+        "${args[@]}" "$src" "$dst"
+        ((go)) && [[ "$direction" == push ]] && fix_perms "$remote"
+    done
+    ((go)) || note "dry run only -- add -y to transfer"
+}
+
+(($#)) || usage
+case "$1" in
+    setup)      shift; cmd_setup "$@" ;;
+    config)     shift; exec "$PY" "$PKG_DIR/config.py" "$@" ;;
+    ssh-setup)  shift; cmd_ssh_setup ;;
+    connect)    shift; cmd_connect ;;
+    disconnect) shift; cmd_disconnect ;;
+    shell)      shift; load_config
+                if (($#)); then
+                    remote_cmd=$(printf '%q ' "$@")
+                    exec ssh -t "$HPCQ_LOGIN_TARGET" -- "$remote_cmd"
+                fi
+                exec ssh -t "$HPCQ_LOGIN_TARGET" ;;
+    run)        shift; (($#)) || usage; load_config
+                # ssh joins its arguments with spaces and the remote shell
+                # re-splits them, so quote each one for that second parse.
+                remote_cmd=$(printf '%q ' "$@")
+                exec ssh -t "$HPCQ_LOGIN_TARGET" -- "$remote_cmd" ;;
+    status)     shift; cmd_status ;;
+    queue)      shift; cmd_queue "$@" ;;
+    install-launcher) shift; cmd_install_launcher "$@" ;;
+    fix-perms)  shift; (($#)) || die "fix-perms needs a path"; load_config
+                for a in "$@"; do fix_perms "$(remote_for "$(relativise "$a")")"; done ;;
+    push)       shift; do_sync push "$@" ;;
+    pull)       shift; do_sync pull "$@" ;;
+    -h|--help|help) usage 0 ;;
+    *) die "unknown command $1 (try --help)" ;;
+esac

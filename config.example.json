@@ -1,0 +1,21 @@
+{
+  "user": "panteater",
+  "login_host": "login.cluster.example.edu",
+  "transfer_host": "dtn.cluster.example.edu",
+  "port": 22,
+
+  "use_ssh_config": true,
+  "ssh_key": "",
+  "login_alias": "",
+  "transfer_alias": "",
+
+  "local_root": "/home/panteater/work/my-project",
+  "remote_root": "/scratch/panteater/my-project",
+  "path_map": {},
+  "log_dirs": ["/scratch/panteater/slurm/logs"],
+
+  "lab_group": "",
+  "sacct_window": "now-14days",
+  "rsync_extra": "",
+  "scheduler": "slurm"
+}

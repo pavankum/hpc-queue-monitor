@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.swp
+.DS_Store
+
+# Configuration and cached job lists live outside the repository
+# ($XDG_CONFIG_HOME and $XDG_CACHE_HOME), but ignore local copies anyway.
+config.json
+*.local.json
+.queue_cache.json
+
+# build artefacts
+build/
+dist/
+*.spec
